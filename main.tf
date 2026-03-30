@@ -187,3 +187,78 @@ resource "aws_api_gateway_stage" "prod" {
   rest_api_id   = aws_api_gateway_rest_api.data_api.id
   stage_name    = "prod"
 }
+
+# =============================================================================
+# Worker Layer - IAM Role, Worker Lambda Function, SQS Event Source Mapping
+# Converted from: constructs/worker_construct.py (WorkerConstruct)
+# =============================================================================
+
+# Data source to package the Worker Lambda code into a zip
+data "archive_file" "worker_function_zip" {
+  type        = "zip"
+  source_file = "${path.module}/lambda/worker/index.py"
+  output_path = "${path.module}/lambda/worker/index.zip"
+}
+
+# IAM Role for Worker Lambda function
+resource "aws_iam_role" "worker_function_role" {
+  name = "worker-function-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Principal = {
+          Service = "lambda.amazonaws.com"
+        }
+      }
+    ]
+  })
+}
+
+# Attach basic execution role for CloudWatch Logs
+resource "aws_iam_role_policy_attachment" "worker_function_basic_execution" {
+  role       = aws_iam_role.worker_function_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+# Attach SQS execution role for reading from SQS event source
+# CDK auto-grants this when using SqsEventSource; in Terraform we must be explicit
+resource "aws_iam_role_policy_attachment" "worker_function_sqs_execution" {
+  role       = aws_iam_role.worker_function_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaSQSQueueExecutionRole"
+}
+
+# Worker Lambda function
+# CDK: _lambda.Function with PYTHON_3_12, timeout=300s, inline code, DLQ
+resource "aws_lambda_function" "worker_function" {
+  function_name    = "event-driven-worker-function"
+  role             = aws_iam_role.worker_function_role.arn
+  runtime          = "python3.12"
+  handler          = "index.handler"
+  timeout          = 300
+  filename         = data.archive_file.worker_function_zip.output_path
+  source_code_hash = data.archive_file.worker_function_zip.output_base64sha256
+
+  dead_letter_config {
+    target_arn = aws_sqs_queue.dead_letter_queue.arn
+  }
+
+  environment {
+    variables = {
+      BUCKET_NAME = aws_s3_bucket.data_bucket.id
+      TABLE_NAME  = aws_dynamodb_table.metadata_table.name
+      TOPIC_ARN   = aws_sns_topic.failure_notification_topic.arn
+    }
+  }
+}
+
+# SQS Event Source Mapping - triggers Worker Lambda from processing queue
+# CDK: self.worker_function.add_event_source(SqsEventSource(processing_queue, batch_size=10))
+resource "aws_lambda_event_source_mapping" "worker_sqs_trigger" {
+  event_source_arn = aws_sqs_queue.processing_queue.arn
+  function_name    = aws_lambda_function.worker_function.arn
+  batch_size       = 10
+}

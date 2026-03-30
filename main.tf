@@ -53,3 +53,13 @@ resource "aws_sqs_queue" "processing_queue" {
     maxReceiveCount     = 3
   })
 }
+
+# =============================================================================
+# Notification Layer - SNS for failure alerts
+# =============================================================================
+
+# SNS topic for failure notifications to SRE team
+resource "aws_sns_topic" "failure_notification_topic" {
+  name         = "FailureNotificationTopic"
+  display_name = "Lambda Failure Notifications"
+}

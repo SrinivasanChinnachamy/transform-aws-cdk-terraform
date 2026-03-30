@@ -31,3 +31,25 @@ resource "aws_dynamodb_table" "metadata_table" {
     type = "S"
   }
 }
+
+# =============================================================================
+# Queue Layer - SQS for async processing
+# =============================================================================
+
+# Dead letter queue for failed messages
+resource "aws_sqs_queue" "dead_letter_queue" {
+  name                      = "DeadLetterQueue"
+  message_retention_seconds = 1209600 # 14 days
+}
+
+# Main processing queue
+resource "aws_sqs_queue" "processing_queue" {
+  name                       = "ProcessingQueue"
+  visibility_timeout_seconds = 300     # Duration.seconds(300)
+  message_retention_seconds  = 604800  # 7 days
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.dead_letter_queue.arn
+    maxReceiveCount     = 3
+  })
+}

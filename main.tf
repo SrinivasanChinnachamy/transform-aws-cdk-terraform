@@ -370,3 +370,103 @@ resource "aws_lambda_event_source_mapping" "worker_sqs_trigger" {
   function_name    = aws_lambda_function.worker_function.arn
   batch_size       = 10
 }
+
+# =============================================================================
+# IAM Policies - Explicit permissions converted from CDK grant methods
+# Source: event_driven_stack.py grant calls
+# =============================================================================
+
+# API Lambda function permissions
+# CDK: queue.processing_queue.grant_send_messages(api.api_function)
+# CDK: storage.metadata_table.grant_write_data(api.api_function)
+resource "aws_iam_role_policy" "api_function_policy" {
+  name = "api-function-policy"
+  role = aws_iam_role.api_function_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "sqs:SendMessage"
+        ]
+        Resource = aws_sqs_queue.processing_queue.arn
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:BatchWriteItem"
+        ]
+        Resource = aws_dynamodb_table.metadata_table.arn
+      }
+    ]
+  })
+}
+
+# Worker Lambda function permissions
+# CDK: storage.data_bucket.grant_write(worker.worker_function)
+# CDK: storage.metadata_table.grant_write_data(worker.worker_function)
+# CDK: notification.notification_topic.grant_publish(worker.worker_function)
+# Plus: SQS permissions for event source mapping and DLQ
+resource "aws_iam_role_policy" "worker_function_policy" {
+  name = "worker-function-policy"
+  role = aws_iam_role.worker_function_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "s3:PutObject",
+          "s3:PutObjectAcl",
+          "s3:PutObjectTagging",
+          "s3:AbortMultipartUpload",
+          "s3:DeleteObject",
+          "s3:DeleteObjectVersion"
+        ]
+        Resource = [
+          aws_s3_bucket.data_bucket.arn,
+          "${aws_s3_bucket.data_bucket.arn}/*"
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:BatchWriteItem"
+        ]
+        Resource = aws_dynamodb_table.metadata_table.arn
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "sns:Publish"
+        ]
+        Resource = aws_sns_topic.failure_notification_topic.arn
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "sqs:ReceiveMessage",
+          "sqs:DeleteMessage",
+          "sqs:GetQueueAttributes"
+        ]
+        Resource = aws_sqs_queue.processing_queue.arn
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "sqs:SendMessage"
+        ]
+        Resource = aws_sqs_queue.dead_letter_queue.arn
+      }
+    ]
+  })
+}

@@ -4,6 +4,10 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 5.0"
     }
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.0"
+    }
   }
 }
 
@@ -69,4 +73,117 @@ resource "aws_sqs_queue" "processing_queue" {
 # CDK: sns.Topic with display_name="Lambda Failure Notifications"
 resource "aws_sns_topic" "failure_notification_topic" {
   display_name = "Lambda Failure Notifications"
+}
+
+# =============================================================================
+# API Layer - IAM Role, Lambda Function, API Gateway REST API, Lambda Integration
+# Converted from: constructs/api_construct.py (ApiConstruct)
+# =============================================================================
+
+# Data source to package the API Lambda code into a zip
+data "archive_file" "api_function_zip" {
+  type        = "zip"
+  source_file = "${path.module}/lambda/api/index.py"
+  output_path = "${path.module}/lambda/api/index.zip"
+}
+
+# IAM Role for API Lambda function
+# CDK creates this automatically; in Terraform we must be explicit
+resource "aws_iam_role" "api_function_role" {
+  name = "api-function-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Principal = {
+          Service = "lambda.amazonaws.com"
+        }
+      }
+    ]
+  })
+}
+
+# Attach basic execution role for CloudWatch Logs
+resource "aws_iam_role_policy_attachment" "api_function_basic_execution" {
+  role       = aws_iam_role.api_function_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+# API Lambda function
+# CDK: _lambda.Function with PYTHON_3_12 runtime, inline code
+resource "aws_lambda_function" "api_function" {
+  function_name    = "event-driven-api-function"
+  role             = aws_iam_role.api_function_role.arn
+  runtime          = "python3.12"
+  handler          = "index.handler"
+  filename         = data.archive_file.api_function_zip.output_path
+  source_code_hash = data.archive_file.api_function_zip.output_base64sha256
+
+  environment {
+    variables = {
+      QUEUE_URL  = aws_sqs_queue.processing_queue.url
+      TABLE_NAME = aws_dynamodb_table.metadata_table.name
+    }
+  }
+}
+
+# API Gateway REST API
+# CDK: apigw.RestApi with rest_api_name="Data Processing API"
+resource "aws_api_gateway_rest_api" "data_api" {
+  name        = "Data Processing API"
+  description = "API for submitting data processing requests"
+}
+
+# API Gateway POST method on root resource
+# CDK: self.api.root.add_method("POST", apigw.LambdaIntegration(self.api_function))
+resource "aws_api_gateway_method" "post_method" {
+  rest_api_id   = aws_api_gateway_rest_api.data_api.id
+  resource_id   = aws_api_gateway_rest_api.data_api.root_resource_id
+  http_method   = "POST"
+  authorization = "NONE"
+}
+
+# API Gateway Lambda integration (AWS_PROXY)
+# CDK: apigw.LambdaIntegration(self.api_function)
+resource "aws_api_gateway_integration" "lambda_integration" {
+  rest_api_id             = aws_api_gateway_rest_api.data_api.id
+  resource_id             = aws_api_gateway_rest_api.data_api.root_resource_id
+  http_method             = aws_api_gateway_method.post_method.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = aws_lambda_function.api_function.invoke_arn
+}
+
+# Lambda permission for API Gateway to invoke the function
+resource "aws_lambda_permission" "api_gateway_invoke" {
+  statement_id  = "AllowAPIGatewayInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.api_function.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.data_api.execution_arn}/*/*"
+}
+
+# API Gateway deployment
+# CDK auto-creates deployment; in Terraform it must be explicit
+resource "aws_api_gateway_deployment" "api_deployment" {
+  rest_api_id = aws_api_gateway_rest_api.data_api.id
+
+  depends_on = [
+    aws_api_gateway_method.post_method,
+    aws_api_gateway_integration.lambda_integration,
+  ]
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# API Gateway stage (prod)
+resource "aws_api_gateway_stage" "prod" {
+  deployment_id = aws_api_gateway_deployment.api_deployment.id
+  rest_api_id   = aws_api_gateway_rest_api.data_api.id
+  stage_name    = "prod"
 }

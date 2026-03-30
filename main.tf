@@ -246,3 +246,127 @@ resource "aws_lambda_permission" "api_gateway_invoke" {
   principal     = "apigateway.amazonaws.com"
   source_arn    = "${aws_api_gateway_rest_api.data_api.execution_arn}/*/*"
 }
+
+# =============================================================================
+# Worker Layer - Processing Lambda with SQS Trigger
+# Source: constructs/worker_construct.py
+# =============================================================================
+
+# IAM Role for Worker Lambda function
+resource "aws_iam_role" "worker_function_role" {
+  name = "worker-function-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Principal = {
+          Service = "lambda.amazonaws.com"
+        }
+      }
+    ]
+  })
+}
+
+# Attach basic execution role for CloudWatch Logs
+resource "aws_iam_role_policy_attachment" "worker_function_basic_execution" {
+  role       = aws_iam_role.worker_function_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+# Archive the inline Worker Lambda code into a zip
+# CDK: _lambda.Code.from_inline(...) → data "archive_file" with source_content
+data "archive_file" "worker_function_code" {
+  type             = "zip"
+  output_path      = "${path.module}/lambda_worker_function.zip"
+  source_content   = <<-EOF
+import json
+import boto3
+import os
+import time
+
+s3 = boto3.client('s3')
+dynamodb = boto3.client('dynamodb')
+sns = boto3.client('sns')
+
+def handler(event, context):
+    for record in event['Records']:
+        try:
+            message = json.loads(record['body'])
+            request_id = message['requestId']
+            data = message['data']
+
+            # Simulate processing
+            time.sleep(2)
+            result = f"Processed: {json.dumps(data)}"
+
+            # Store result in S3
+            s3.put_object(
+                Bucket=os.environ['BUCKET_NAME'],
+                Key=f"results/{request_id}.json",
+                Body=json.dumps({'result': result, 'requestId': request_id})
+            )
+
+            # Update status in DynamoDB
+            dynamodb.update_item(
+                TableName=os.environ['TABLE_NAME'],
+                Key={'requestId': {'S': request_id}},
+                UpdateExpression='SET #status = :status, #result = :result',
+                ExpressionAttributeNames={'#status': 'status', '#result': 'result'},
+                ExpressionAttributeValues={
+                    ':status': {'S': 'completed'},
+                    ':result': {'S': f"s3://{os.environ['BUCKET_NAME']}/results/{request_id}.json"}
+                }
+            )
+
+        except Exception as e:
+            error_msg = f"Error processing request {message.get('requestId', 'unknown')}: {str(e)}"
+            print(error_msg)
+
+            # Notify SRE team about failure
+            sns.publish(
+                TopicArn=os.environ['TOPIC_ARN'],
+                Subject='Lambda Processing Failure - Action Required',
+                Message=f"Request ID: {message.get('requestId', 'unknown')}\nError: {str(e)}\nMessage: {json.dumps(message)}"
+            )
+            raise
+
+    return {'statusCode': 200}
+EOF
+  source_content_filename = "index.py"
+}
+
+# Worker Lambda function
+# CDK: _lambda.Function(runtime=PYTHON_3_12, handler="index.handler",
+#       timeout=Duration.seconds(300), dead_letter_queue=dlq)
+resource "aws_lambda_function" "worker_function" {
+  function_name    = "worker-function"
+  runtime          = "python3.12"
+  handler          = "index.handler"
+  timeout          = 300
+  role             = aws_iam_role.worker_function_role.arn
+  filename         = data.archive_file.worker_function_code.output_path
+  source_code_hash = data.archive_file.worker_function_code.output_base64sha256
+
+  environment {
+    variables = {
+      BUCKET_NAME = aws_s3_bucket.data_bucket.id
+      TABLE_NAME  = aws_dynamodb_table.metadata_table.name
+      TOPIC_ARN   = aws_sns_topic.failure_notification_topic.arn
+    }
+  }
+
+  dead_letter_config {
+    target_arn = aws_sqs_queue.dead_letter_queue.arn
+  }
+}
+
+# SQS event source mapping for Worker Lambda
+# CDK: add_event_source(SqsEventSource(processing_queue, batch_size=10))
+resource "aws_lambda_event_source_mapping" "worker_sqs_trigger" {
+  event_source_arn = aws_sqs_queue.processing_queue.arn
+  function_name    = aws_lambda_function.worker_function.arn
+  batch_size       = 10
+}

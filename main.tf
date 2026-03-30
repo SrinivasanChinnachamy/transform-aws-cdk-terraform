@@ -69,3 +69,14 @@ resource "aws_sqs_queue" "processing_queue" {
     maxReceiveCount     = 3
   })
 }
+
+# =============================================================================
+# Notification Layer - SNS for Failure Alerts
+# Source: constructs/notification_construct.py
+# =============================================================================
+
+# SNS topic for failure notifications to SRE team
+# CDK: sns.Topic(display_name="Lambda Failure Notifications")
+resource "aws_sns_topic" "failure_notification_topic" {
+  display_name = "Lambda Failure Notifications"
+}

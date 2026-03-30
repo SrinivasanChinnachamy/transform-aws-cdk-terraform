@@ -262,3 +262,136 @@ resource "aws_lambda_event_source_mapping" "worker_sqs_trigger" {
   function_name    = aws_lambda_function.worker_function.arn
   batch_size       = 10
 }
+
+# =============================================================================
+# IAM Policies - Converted from CDK grant_* methods in event_driven_stack.py
+# =============================================================================
+
+# 1. queue.processing_queue.grant_send_messages(api.api_function)
+resource "aws_iam_role_policy" "api_function_sqs_send" {
+  name = "api-function-sqs-send"
+  role = aws_iam_role.api_function_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "sqs:SendMessage"
+        ]
+        Resource = aws_sqs_queue.processing_queue.arn
+      }
+    ]
+  })
+}
+
+# 2. storage.metadata_table.grant_write_data(api.api_function)
+resource "aws_iam_role_policy" "api_function_dynamodb_write" {
+  name = "api-function-dynamodb-write"
+  role = aws_iam_role.api_function_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:BatchWriteItem"
+        ]
+        Resource = aws_dynamodb_table.metadata_table.arn
+      }
+    ]
+  })
+}
+
+# 3. storage.data_bucket.grant_write(worker.worker_function)
+resource "aws_iam_role_policy" "worker_function_s3_write" {
+  name = "worker-function-s3-write"
+  role = aws_iam_role.worker_function_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "s3:PutObject",
+          "s3:PutObjectLegalHold",
+          "s3:PutObjectRetention",
+          "s3:PutObjectTagging",
+          "s3:PutObjectVersionTagging",
+          "s3:Abort*",
+          "s3:DeleteObject*"
+        ]
+        Resource = [
+          aws_s3_bucket.data_bucket.arn,
+          "${aws_s3_bucket.data_bucket.arn}/*"
+        ]
+      }
+    ]
+  })
+}
+
+# 4. storage.metadata_table.grant_write_data(worker.worker_function)
+resource "aws_iam_role_policy" "worker_function_dynamodb_write" {
+  name = "worker-function-dynamodb-write"
+  role = aws_iam_role.worker_function_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:BatchWriteItem"
+        ]
+        Resource = aws_dynamodb_table.metadata_table.arn
+      }
+    ]
+  })
+}
+
+# 5. notification.notification_topic.grant_publish(worker.worker_function)
+resource "aws_iam_role_policy" "worker_function_sns_publish" {
+  name = "worker-function-sns-publish"
+  role = aws_iam_role.worker_function_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "sns:Publish"
+        ]
+        Resource = aws_sns_topic.failure_notification_topic.arn
+      }
+    ]
+  })
+}
+
+# 6. Worker Lambda DLQ send permission (needed for dead_letter_config)
+resource "aws_iam_role_policy" "worker_function_dlq_send" {
+  name = "worker-function-dlq-send"
+  role = aws_iam_role.worker_function_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "sqs:SendMessage"
+        ]
+        Resource = aws_sqs_queue.dead_letter_queue.arn
+      }
+    ]
+  })
+}
